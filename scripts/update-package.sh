@@ -151,7 +151,11 @@ for path in "${raw_paths[@]}"; do
   used_names[${fname}]=1
   raw_url="https://raw.githubusercontent.com/${ghrepo}/${tag}/${path}"
   curl -fsSL --retry 3 -o "${tmp}/${fname}" "${raw_url}"
-  urls+=("${raw_url}")
+  if [[ ${fname} == LICENSE ]] && grep -qE 'LICENSE-\$\{?pkgver\}?' "${pkgdir}/PKGBUILD"; then
+    urls+=("LICENSE-${newver}::${raw_url}")
+  else
+    urls+=("${raw_url}")
+  fi
   sums+=("$(sha512sum "${tmp}/${fname}" | cut -d' ' -f1)")
   rm -f "${tmp}/${fname}"
 done
