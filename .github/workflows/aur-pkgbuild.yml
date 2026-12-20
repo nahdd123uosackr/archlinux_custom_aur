@@ -41,7 +41,10 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed git curl jq python openssh
 
+      # 브랜치를 명시해 detached HEAD가 아닌 상태로 체크아웃한다 (push/pull 가능하게).
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Prepare build user and git
         run: |
@@ -129,19 +132,30 @@ jobs:
             msg="${msg}${p}: update to ${v}"
           done
           git commit -m "$msg"
-          git push
+          git push origin "HEAD:${{ github.ref_name }}"
 
+      # 변경이 없어도 매번 실행한다. deploy-aur.sh가 AUR과 비교해 다를 때만 push하므로,
+      # 이전 실행에서 미러 커밋 후 AUR push만 실패했어도 다음 실행에서 따라잡는다.
       - name: Deploy to AUR
-        if: steps.update.outputs.changed == '1'
+        env:
+          CHANGED: ${{ steps.update.outputs.changed }}
         shell: bash
         run: |
           set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            if [ "${CHANGED}" = "1" ]; then
+              echo "::error::secret AUR_SSH_PRIVATE_KEY가 없습니다. Settings → Secrets and variables → Actions에 등록하세요."
+              exit 1
+            fi
+            echo "::warning::secret AUR_SSH_PRIVATE_KEY가 없어 AUR 배포를 건너뜁니다."
+            exit 0
+          fi
           install -d -m700 /root/.ssh
+          trap 'rm -f "$AUR_KEY"' EXIT
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$AUR_KEY"
           chmod 600 "$AUR_KEY"
-          ssh-keyscan -t ed25519 aur.archlinux.org >> /root/.ssh/known_hosts 2>/dev/null
-          bash scripts/deploy-aur.sh
-          rm -f "$AUR_KEY"
+          ssh-keyscan -t ed25519 aur.archlinux.org >> /root/.ssh/known_hosts 2>/dev/null || true
+          SKIP_PULL=1 bash scripts/deploy-aur.sh
 
       - name: Keepalive (schedule 비활성화 방지)
         if: always()
@@ -160,13 +174,24 @@ jobs:
             echo "변경 없음"
           else
             git commit -m "chore: keepalive $(date -u +%F)"
-            git push
+            git push origin "HEAD:${{ github.ref_name }}"
           fi
 
       - name: Report failure
         if: failure()
         shell: bash
         run: |
+          # 이미 열린 실패 이슈가 있으면 새로 만들지 않는다 (30분마다 쌓이는 것 방지).
+          open_count=$(curl -fsSL \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${{ github.repository }}/issues?state=open&per_page=100" \
+            | jq '[.[] | select(.pull_request == null) | select(.title | startswith("AUR 동기화 실패"))] | length' \
+            || echo 0)
+          if [ "${open_count:-0}" -gt 0 ]; then
+            echo "열린 실패 이슈가 이미 있어 새 이슈를 만들지 않습니다."
+            exit 0
+          fi
           title="AUR 동기화 실패: $(date -u +%F)"
           body="로그: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           curl -fsSL -X POST \
