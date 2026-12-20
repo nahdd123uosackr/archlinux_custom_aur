@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# AUR push 전용 (로컬 실행)
+# AUR push (CI/로컬 공용)
 #
-# AUR SSH 개인키는 이 PC(~/.ssh/aur)에만 존재한다. GitHub에는 아무 자격증명도 두지 않는다.
+# CI에서는 워크플로가 secret AUR_SSH_PRIVATE_KEY를 파일로 풀어 AUR_KEY로 넘긴다.
+# 로컬에서는 ~/.ssh/aur (AUR 계정에 등록한 키)를 쓴다. 키 값 자체는 어디에도 출력하지 않는다.
 #
 # 사용법:
-#   scripts/deploy-aur.sh              # 변경분만 push
+#   scripts/deploy-aur.sh              # AUR과 다른 패키지만 push (멱등: 이미 같으면 아무것도 안 함)
 #   scripts/deploy-aur.sh --dry-run    # 무엇이 바뀔지 확인
 #
 # 환경변수:
-#   AUR_KEY   SSH 키 경로 (기본: ~/.ssh/aur)
-#   AUR_ROOT  AUR 체크아웃 디렉터리 (기본: ~/.cache/aur-push)
+#   AUR_KEY    SSH 키 경로 (기본: ~/.ssh/aur)
+#   AUR_ROOT   AUR 체크아웃 디렉터리 (기본: ~/.cache/aur-push)
+#   SKIP_PULL  1이면 미러 저장소 pull 생략 (CI에서는 자동 생략)
 set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -18,11 +20,35 @@ AUR_ROOT=${AUR_ROOT:-$HOME/.cache/aur-push}
 DRY_RUN=0
 [[ ${1:-} == --dry-run ]] && DRY_RUN=1
 
-[[ -f ${AUR_KEY} ]] || { echo "SSH 키가 없습니다: ${AUR_KEY}" >&2; exit 1; }
+# 빈 파일(secret 미등록 시 워크플로가 만든 파일 등)도 여기서 걸러낸다.
+if [[ ! -s ${AUR_KEY} ]]; then
+  echo "SSH 키가 없거나 비어 있습니다: ${AUR_KEY}" >&2
+  echo "CI라면 저장소 secret AUR_SSH_PRIVATE_KEY 등록 여부를 확인하세요." >&2
+  exit 1
+fi
+if ! ssh-keygen -y -P '' -f "${AUR_KEY}" >/dev/null 2>&1; then
+  echo "SSH 키를 읽을 수 없습니다 (형식 오류 또는 암호 걸린 키): ${AUR_KEY}" >&2
+  exit 1
+fi
 export GIT_SSH_COMMAND="ssh -i ${AUR_KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
 
-# 1) 미러 저장소 최신화 (변경이 없으면 즉시 종료)
-git -C "${REPO_DIR}" pull --ff-only --quiet || { echo "pull 실패: ${REPO_DIR}" >&2; exit 1; }
+# 인증을 먼저 확인한다. 여기서 실패하면 clone 실패를 '신규 패키지'로 오인하지 않는다.
+if ! ssh -i "${AUR_KEY}" -o IdentitiesOnly=yes -o BatchMode=yes \
+      -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
+      aur@aur.archlinux.org help >/dev/null 2>&1; then
+  echo "AUR SSH 인증 실패: 이 키의 공개키가 AUR 계정에 등록됐는지 확인하세요." >&2
+  exit 1
+fi
+
+# 1) 미러 저장소 최신화.
+# CI 체크아웃은 detached HEAD라 pull이 실패하므로 건너뛴다.
+# (CI 워크스페이스는 방금 커밋·push한 상태 그대로라 pull이 필요 없다.)
+# 로컬에서도 브랜치+upstream이 있을 때만 pull한다.
+if [[ ${SKIP_PULL:-0} != 1 && -z ${CI:-} ]] \
+   && git -C "${REPO_DIR}" symbolic-ref -q HEAD >/dev/null \
+   && git -C "${REPO_DIR}" rev-parse -q --verify '@{upstream}' >/dev/null; then
+  git -C "${REPO_DIR}" pull --ff-only --quiet || { echo "pull 실패: ${REPO_DIR}" >&2; exit 1; }
+fi
 
 changed=0
 mkdir -p "${AUR_ROOT}"
@@ -39,11 +65,18 @@ for pkgdir in "${REPO_DIR}"/*/; do
     git -C "${aur_dir}" pull --ff-only --quiet || true
   elif ! git clone --quiet "ssh://aur@aur.archlinux.org/${pkgbase}.git" "${aur_dir}" 2>/dev/null; then
     # AUR은 빈 저장소를 미리 만들어 주지 않는다. 최초 push가 곧 패키지 등록이다.
+    # (위에서 인증을 확인했으므로 clone 실패는 미등록 패키지로 본다.)
     new_pkg=1
     rm -rf "${aur_dir}"
-    git init --quiet "${aur_dir}"
+    git init --quiet -b master "${aur_dir}"
     git -C "${aur_dir}" remote add origin "ssh://aur@aur.archlinux.org/${pkgbase}.git"
   fi
+
+  # 커밋 identity가 없으면 채운다 (CI는 전역 설정이 있지만 로컬 신규 clone 대비).
+  git -C "${aur_dir}" config user.name >/dev/null 2>&1 \
+    || git -C "${aur_dir}" config user.name "aur-bot"
+  git -C "${aur_dir}" config user.email >/dev/null 2>&1 \
+    || git -C "${aur_dir}" config user.email "aur-bot@users.noreply.github.com"
 
   # .SRCINFO 일치 검증 후 복사
   if ! diff -q "${pkgdir}PKGBUILD" "${aur_dir}/PKGBUILD" >/dev/null 2>&1 \
@@ -69,7 +102,8 @@ for pkgdir in "${REPO_DIR}"/*/; do
     else
       git -C "${aur_dir}" commit -q -m "upgpkg: ${pkgbase} ${ver}-${rel}"
     fi
-    git -C "${aur_dir}" push -q
+    # upstream이 없는 신규 저장소에서도 되도록 대상 브랜치를 명시한다.
+    git -C "${aur_dir}" push -q origin HEAD:master
     if (( new_pkg )); then
       echo "AUR 최초 등록 완료: ${pkgbase} ${ver}-${rel}"
     else
