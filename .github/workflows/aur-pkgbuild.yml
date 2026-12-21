@@ -1,6 +1,8 @@
 name: AUR release sync
 
-# 업스트림 릴리스 확인 → PKGBUILD/.SRCINFO 갱신 → 미러 저장소 커밋 → AUR push
+# 업스트림 릴리스 확인 → PKGBUILD/.SRCINFO 갱신 → AUR push → 미러 저장소 커밋
+# 미러 커밋(버전 기록)은 AUR push 성공 후에만 남긴다. 배포가 실패하면 기록이
+# 전진하지 않아 다음 실행이 같은 업데이트를 다시 감지하고 재시도한다.
 # 필요한 secret: AUR_SSH_PRIVATE_KEY  (AUR 계정에 등록한 전용 키의 개인키)
 # 필요한 secret 아님: GITHUB_TOKEN (자동 제공)
 
@@ -112,6 +114,33 @@ jobs:
             echo "::endgroup::"
           done
 
+      # 미러 커밋보다 먼저 실행한다. 여기서 실패하면 버전 기록이 남지 않아
+      # 다음 실행이 재감지·재시도한다 (실패 시 revert 커밋을 쌓는 방식보다 깨끗하다).
+      # 변경이 없어도 매번 실행한다. deploy-aur.sh가 AUR과 비교해 다를 때만 push하므로,
+      # 과거 실행에서 미러만 앞서간 경우도 여기서 따라잡는다.
+      - name: Deploy to AUR
+        env:
+          CHANGED: ${{ steps.update.outputs.changed }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            if [ "${CHANGED}" = "1" ]; then
+              echo "::error::secret AUR_SSH_PRIVATE_KEY가 없습니다. Settings → Secrets and variables → Actions에 등록하세요."
+              exit 1
+            fi
+            echo "::warning::secret AUR_SSH_PRIVATE_KEY가 없어 AUR 배포를 건너뜁니다."
+            exit 0
+          fi
+          install -d -m700 /root/.ssh
+          trap 'rm -f "$AUR_KEY"' EXIT
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$AUR_KEY"
+          chmod 600 "$AUR_KEY"
+          ssh-keyscan -t ed25519 aur.archlinux.org >> /root/.ssh/known_hosts 2>/dev/null || true
+          SKIP_PULL=1 bash scripts/deploy-aur.sh
+
+      # AUR 배포 성공 후에만 버전 기록을 남긴다. 이 push가 실패해도 다음 실행에서
+      # 배포 단계가 AUR과 같음을 확인(no-op)하고 커밋만 다시 하므로 자가 복구된다.
       - name: Commit to mirror repository
         if: steps.update.outputs.changed == '1'
         shell: bash
@@ -133,29 +162,6 @@ jobs:
           done
           git commit -m "$msg"
           git push origin "HEAD:${{ github.ref_name }}"
-
-      # 변경이 없어도 매번 실행한다. deploy-aur.sh가 AUR과 비교해 다를 때만 push하므로,
-      # 이전 실행에서 미러 커밋 후 AUR push만 실패했어도 다음 실행에서 따라잡는다.
-      - name: Deploy to AUR
-        env:
-          CHANGED: ${{ steps.update.outputs.changed }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
-            if [ "${CHANGED}" = "1" ]; then
-              echo "::error::secret AUR_SSH_PRIVATE_KEY가 없습니다. Settings → Secrets and variables → Actions에 등록하세요."
-              exit 1
-            fi
-            echo "::warning::secret AUR_SSH_PRIVATE_KEY가 없어 AUR 배포를 건너뜁니다."
-            exit 0
-          fi
-          install -d -m700 /root/.ssh
-          trap 'rm -f "$AUR_KEY"' EXIT
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$AUR_KEY"
-          chmod 600 "$AUR_KEY"
-          ssh-keyscan -t ed25519 aur.archlinux.org >> /root/.ssh/known_hosts 2>/dev/null || true
-          SKIP_PULL=1 bash scripts/deploy-aur.sh
 
       - name: Keepalive (schedule 비활성화 방지)
         if: always()
