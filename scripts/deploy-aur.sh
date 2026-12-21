@@ -51,7 +51,18 @@ if [[ ${SKIP_PULL:-0} != 1 && -z ${CI:-} ]] \
 fi
 
 changed=0
+failures=0
 mkdir -p "${AUR_ROOT}"
+
+# PKGBUILD에서 epoch:pkgver-pkgrel 문자열을 뽑는다.
+pkg_version() {
+  local epoch ver rel
+  epoch=$(sed -n 's/^epoch=//p' "$1" | head -1)
+  ver=$(sed -n 's/^pkgver=//p' "$1" | head -1)
+  rel=$(sed -n 's/^pkgrel=//p' "$1" | head -1)
+  [[ -n ${epoch} ]] && printf '%s:' "${epoch}"
+  printf '%s-%s' "${ver}" "${rel:-1}"
+}
 
 shopt -s nullglob
 for pkgdir in "${REPO_DIR}"/*/; do
@@ -85,6 +96,17 @@ for pkgdir in "${REPO_DIR}"/*/; do
     rel=$(sed -n 's/^pkgrel=//p' "${pkgdir}PKGBUILD")
     echo "변경 감지: ${pkgbase} ${ver}-${rel}"
 
+    # 미러 버전이 AUR보다 낮으면(버전 기록을 되돌린 경우 등) AUR이 다운그레이드
+    # push를 거부한다. 그 패키지만 건너뛰고 나머지는 계속 배포한다.
+    if (( ! new_pkg )) && [[ -f ${aur_dir}/PKGBUILD ]] && command -v vercmp >/dev/null; then
+      mirror_ver=$(pkg_version "${pkgdir}PKGBUILD")
+      aur_ver=$(pkg_version "${aur_dir}/PKGBUILD")
+      if [[ $(vercmp "${mirror_ver}" "${aur_ver}") -lt 0 ]]; then
+        echo "::warning::${pkgbase}: 미러 ${mirror_ver} < AUR ${aur_ver} 라 다운그레이드를 건너뜁니다. 미러 버전을 AUR 이상으로 맞추세요."
+        continue
+      fi
+    fi
+
     if (( DRY_RUN )); then
       if (( new_pkg )); then
         echo "  (AUR 최초 등록 예정: ${pkgbase})"
@@ -103,14 +125,23 @@ for pkgdir in "${REPO_DIR}"/*/; do
       git -C "${aur_dir}" commit -q -m "upgpkg: ${pkgbase} ${ver}-${rel}"
     fi
     # upstream이 없는 신규 저장소에서도 되도록 대상 브랜치를 명시한다.
-    git -C "${aur_dir}" push -q origin HEAD:master
-    if (( new_pkg )); then
-      echo "AUR 최초 등록 완료: ${pkgbase} ${ver}-${rel}"
+    # 한 패키지 push가 실패해도 나머지 패키지 배포는 계속하고, 마지막에 실패로 끝낸다.
+    if git -C "${aur_dir}" push -q origin HEAD:master; then
+      if (( new_pkg )); then
+        echo "AUR 최초 등록 완료: ${pkgbase} ${ver}-${rel}"
+      else
+        echo "AUR push 완료: ${pkgbase} ${ver}-${rel}"
+      fi
+      changed=1
     else
-      echo "AUR push 완료: ${pkgbase} ${ver}-${rel}"
+      echo "::error::${pkgbase} AUR push 실패 (${ver}-${rel})" >&2
+      failures=$((failures + 1))
     fi
-    changed=1
   fi
 done
 
 (( changed )) || echo "AUR에 반영할 변경 없음"
+if (( failures )); then
+  echo "${failures}개 패키지 배포 실패" >&2
+  exit 1
+fi
