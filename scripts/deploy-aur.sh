@@ -22,12 +22,12 @@ DRY_RUN=0
 
 # 빈 파일(secret 미등록 시 워크플로가 만든 파일 등)도 여기서 걸러낸다.
 if [[ ! -s ${AUR_KEY} ]]; then
-  echo "SSH 키가 없거나 비어 있습니다: ${AUR_KEY}" >&2
+  echo "::error::SSH 키가 없거나 비어 있습니다: ${AUR_KEY}" >&2
   echo "CI라면 저장소 secret AUR_SSH_PRIVATE_KEY 등록 여부를 확인하세요." >&2
   exit 1
 fi
 if ! ssh-keygen -y -P '' -f "${AUR_KEY}" >/dev/null 2>&1; then
-  echo "SSH 키를 읽을 수 없습니다 (형식 오류 또는 암호 걸린 키): ${AUR_KEY}" >&2
+  echo "::error::SSH 키를 읽을 수 없습니다 (형식 오류 또는 암호 걸린 키): ${AUR_KEY}" >&2
   exit 1
 fi
 export GIT_SSH_COMMAND="ssh -i ${AUR_KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
@@ -36,7 +36,7 @@ export GIT_SSH_COMMAND="ssh -i ${AUR_KEY} -o IdentitiesOnly=yes -o BatchMode=yes
 if ! ssh -i "${AUR_KEY}" -o IdentitiesOnly=yes -o BatchMode=yes \
       -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
       aur@aur.archlinux.org help >/dev/null 2>&1; then
-  echo "AUR SSH 인증 실패: 이 키의 공개키가 AUR 계정에 등록됐는지 확인하세요." >&2
+  echo "::error::AUR SSH 인증 실패: 이 키의 공개키가 AUR 계정에 등록됐는지 확인하세요." >&2
   exit 1
 fi
 
